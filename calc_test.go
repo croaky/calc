@@ -34,6 +34,8 @@ func TestEval(t *testing.T) {
 		{"1e3", "1000"},
 		{"1e-9", "1e-09"},
 		{"1e30 + 0.5", "1e+30"},
+		{strings.Repeat("1+", 200) + "1", "201"},
+		{"0b00001" + strings.Repeat("0", 9999) + " >> 9999", "1"},
 	}
 	for _, tt := range tests {
 		v, err := eval(tt.in, nil)
@@ -62,6 +64,15 @@ func TestEvalErrors(t *testing.T) {
 		{"(1 << 6000) * (1 << 5000)", "integer exceeds 10000 bits"},
 		{"(1 << 9999) + (1 << 9999)", "integer exceeds 10000 bits"},
 		{strings.Repeat("9", 3100), "integer exceeds 10000 bits"},
+		{"0b" + strings.Repeat("1", 10001), "integer exceeds 10000 bits"},
+		{"0x" + strings.Repeat("f", 2501), "integer exceeds 10000 bits"},
+		{"0o" + strings.Repeat("7", 3335), "integer exceeds 10000 bits"},
+		{"0" + strings.Repeat("7", 3335), "integer exceeds 10000 bits"},
+		{strings.Repeat("1+", 8193) + "1", "expression exceeds 16384 bytes"},
+		{strings.Repeat("@", 16385), "expression exceeds 16384 bytes"},
+		{strings.Repeat("1+", 1001) + "1", "expression exceeds depth 1000"},
+		{strings.Repeat("(", 1001) + "1" + strings.Repeat(")", 1001), "expression exceeds depth 1000"},
+		{strings.Repeat("- ", 1001) + "1", "expression exceeds depth 1000"},
 		{"1e10000", "float exceeds 10000 bits"},
 		{"1e-10000", "float exceeds 10000 bits"},
 		{"0x1p500000000 + 1", "float exceeds 10000 bits"},
@@ -142,4 +153,19 @@ func TestRunSanitizesErrors(t *testing.T) {
 	is.Eq(lines[0], `error: "\x1b[2J\rhi" is not a number`)
 	is.Eq(lines[1], `error: '\x1b' is not a number`)
 	is.Eq(lines[2], `error: "\u202efake" is not a number`)
+}
+
+func TestRunExpressionLimit(t *testing.T) {
+	is := is.New(t)
+	longLine := strings.Repeat("1+", 8193) + "1"
+	deepLine := strings.Repeat("1+", 1001) + "1"
+	in := "42\n" + longLine + "\n" + deepLine + "\n_ + 1\n"
+	var out strings.Builder
+	is.NoErr(run(strings.NewReader(in), &out))
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	is.Eq(len(lines), 4)
+	is.Eq(lines[0], "42")
+	is.Eq(lines[1], "error: expression exceeds 16384 bytes")
+	is.Eq(lines[2], "error: expression exceeds depth 1000")
+	is.Eq(lines[3], "43")
 }

@@ -16,6 +16,14 @@ import (
 )
 
 const (
+	// maxLineBytes limits the byte length of one expression. It bounds
+	// parser memory and total AST nodes while allowing a 10000-bit
+	// binary literal.
+	maxLineBytes = 16384
+	// maxDepth limits recursion depth in evalExpr, so deep operator
+	// chains or parentheses return an error instead of overflowing the
+	// stack.
+	maxDepth = 1000
 	// maxShift limits the count of a shift.
 	maxShift = 10000
 	// maxBits limits integer bit length, float binary exponent, and
@@ -89,6 +97,45 @@ func checkValue(v constant.Value) (constant.Value, error) {
 	return v, nil
 }
 
+// checkIntLiteral rejects an integer literal whose significant digit
+// count cannot fit in maxBits, before constant.MakeFromLiteral spends
+// time converting it.
+func checkIntLiteral(s string) error {
+	maxDigits := 3011 // floor(maxBits / log2(10)) + 1
+	digits := s
+	if len(s) >= 2 && s[0] == '0' {
+		switch s[1] {
+		case 'b', 'B':
+			maxDigits = maxBits
+			digits = s[2:]
+		case 'o', 'O':
+			maxDigits = (maxBits + 2) / 3
+			digits = s[2:]
+		case 'x', 'X':
+			maxDigits = maxBits / 4
+			digits = s[2:]
+		default:
+			maxDigits = (maxBits + 2) / 3
+			digits = s[1:]
+		}
+	}
+	n := 0
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if c == '_' {
+			continue
+		}
+		if n == 0 && c == '0' {
+			continue
+		}
+		n++
+		if n > maxDigits {
+			return fmt.Errorf("integer exceeds %d bits", maxBits)
+		}
+	}
+	return nil
+}
+
 // eval parses line as a Go expression and computes it with exact
 // arithmetic. The identifier _ reads prev, the result of the line
 // before, as in irb. A nil prev makes _ an error.
@@ -97,18 +144,29 @@ func checkValue(v constant.Value) (constant.Value, error) {
 // the exact quotient, so 7/2 is 3.5 and not 3. go/constant keeps a
 // quotient as a rational, so 0.1*3 is exactly 0.3.
 func eval(line string, prev constant.Value) (constant.Value, error) {
+	if len(line) > maxLineBytes {
+		return nil, fmt.Errorf("expression exceeds %d bytes", maxLineBytes)
+	}
 	expr, err := parser.ParseExpr(line)
 	if err != nil {
 		return nil, errors.New("syntax error")
 	}
-	return evalExpr(expr, prev)
+	return evalExpr(expr, prev, 0)
 }
 
-func evalExpr(e ast.Expr, prev constant.Value) (constant.Value, error) {
+func evalExpr(e ast.Expr, prev constant.Value, depth int) (constant.Value, error) {
+	if depth > maxDepth {
+		return nil, fmt.Errorf("expression exceeds depth %d", maxDepth)
+	}
 	switch e := e.(type) {
 	case *ast.BasicLit:
 		if e.Kind != token.INT && e.Kind != token.FLOAT {
 			return nil, fmt.Errorf("%s is not a number", safeToken(e.Value))
+		}
+		if e.Kind == token.INT {
+			if err := checkIntLiteral(e.Value); err != nil {
+				return nil, err
+			}
 		}
 		return checkValue(constant.MakeFromLiteral(e.Value, e.Kind, 0))
 	case *ast.Ident:
@@ -120,19 +178,19 @@ func evalExpr(e ast.Expr, prev constant.Value) (constant.Value, error) {
 		}
 		return checkValue(prev)
 	case *ast.ParenExpr:
-		return evalExpr(e.X, prev)
+		return evalExpr(e.X, prev, depth+1)
 	case *ast.UnaryExpr:
-		x, err := evalExpr(e.X, prev)
+		x, err := evalExpr(e.X, prev, depth+1)
 		if err != nil {
 			return nil, err
 		}
 		return unary(e.Op, x)
 	case *ast.BinaryExpr:
-		x, err := evalExpr(e.X, prev)
+		x, err := evalExpr(e.X, prev, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		y, err := evalExpr(e.Y, prev)
+		y, err := evalExpr(e.Y, prev, depth+1)
 		if err != nil {
 			return nil, err
 		}
